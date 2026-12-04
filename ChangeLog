@@ -1,3 +1,18 @@
+Fri Dec 4 2026 - Version 2.1.0
+
+This is a maintenance release to fix issues since last release.
+
+  - Count scheduler and job workers in the TAP cluster's pg_stat_activity.
+    Thanks to Feng Ruohang for the patch.
+
+  - Restart the scheduler when it is terminated while the server is running.
+    The scheduler exited with code 0 on SIGTERM, which unregisters the
+    background worker. After a pg_terminate_backend() or a DROP DATABASE
+    ... WITH (FORCE) on the jobs database no job was executed anymore
+    until the next server restart. Exit with code 1 so that the postmaster
+    restarts it after bgw_restart_time, the postmaster never restarts
+    background workers during a server shutdown.
+
 Sat Apr 18 2026 - Version 2.0.0
 
 This major release is a rewrite of the Perl scheduler into a PostgreSQL
