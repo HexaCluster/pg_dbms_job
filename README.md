@@ -80,11 +80,11 @@ Each database that needs to use `pg_dbms_job` must creates the extension:
 
 To upgrade to a new version execute:
 
-    psql -d mydb -c 'ALTER EXTENSION pg_dbms_job UPDATE TO "2.0.0"'
+    psql -d mydb -c 'ALTER EXTENSION pg_dbms_job UPDATE TO "2.2.0"'
 
 If you doesn't have the privileges to create an extension you can just import the extension file into the database, for example:
 
-    psql -d mydb -f sql/pg_dbms_job--2.0.0.sql
+    psql -d mydb -f sql/pg_dbms_job--2.2.0.sql
 
 This is especially useful for database n DBaas cloud services. To upgrade just import the extension upgrade files using psql.
 
@@ -192,10 +192,16 @@ By default a user can not use pg_dbms_job, he must be granted privileges to the 
 
 ```
 GRANT USAGE ON SCHEMA dbms_job TO <role>;
-GRANT ALL ON ALL TABLES IN SCHEMA dbms_job TO <role>;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA dbms_job TO <role>;
 GRANT ALL ON ALL SEQUENCES IN SCHEMA dbms_job TO <role>;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA dbms_job TO <role>;
 GRANT EXECUTE ON ALL PROCEDURES IN SCHEMA dbms_job TO <role>;
+```
+
+Do not use `GRANT ALL` on the tables. The `TRIGGER`, `TRUNCATE` and `REFERENCES` privileges are not necessary to submit jobs and must not be granted to users that are not trusted. Up to version 2.1.0 this documentation recommended `GRANT ALL`, after an upgrade revoke these privileges from each role concerned. They are listed by `ALTER EXTENSION pg_dbms_job UPDATE`:
+
+```
+REVOKE TRIGGER, TRUNCATE, REFERENCES ON ALL TABLES IN SCHEMA dbms_job FROM <role> CASCADE;
 ```
 
 A job will be taken in account by the scheduler only when the transaction where it has been created is committed. It is transactional so no risk that it will be executed if the transaction is aborted.
@@ -203,6 +209,10 @@ A job will be taken in account by the scheduler only when the transaction where 
 By default the scheduler allow 1000 jobs to be executed at the same time, you may want to control this value to a lower or a upper value. This limit can be changed in the configuration file with directive `job_queue_processes`. Note that if your system doesn't have enough resources to run all the jobs at the same time it could be problematic. You must also take attention to who is authorised to submit jobs because this could affect the performances of the server.
 
 Jobs are executed with as the user that defined the job and with the search path used at the time of the job submission. This information is available in attributes `log_user` and `schema_user` of table `dbms_job.all_scheduled_jobs` and `dbms_job.all_async_jobs`. That mean that the pg_dbms_job user of the scheduler must have the privilege to change the user using `SET ROLE <jobuser>.`. This allow the user that have submitted the job to view its entries in the history table. This user can be defined using `pg_dbms_job.username` with default to `postgres`.
+
+The code of a job and its interval are both executed with the identity of the job owner, under the same restrictions as a `SECURITY DEFINER` function: `SET ROLE`, `RESET ROLE` and `SET SESSION AUTHORIZATION` are not allowed in a job. If the interval of a job can not be evaluated, the job is not executed, it is marked as broken and the error is reported in the history table.
+
+When the scheduler user is a superuser, its own updates of the pg_dbms_job tables do not fire ordinary triggers. If you have created a trigger on these tables, for example on `dbms_job.all_scheduler_job_run_details` to be alerted of a job failure, it must be enabled with `ALTER TABLE ... ENABLE ALWAYS TRIGGER ...`. Its function is executed with the privileges of the scheduler user.
 
 
 ## [Jobs execution history](#jobs-execution-history)

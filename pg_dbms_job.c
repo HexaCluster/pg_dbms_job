@@ -43,6 +43,7 @@
 #include <sys/time.h>
 
 #include "access/xact.h"
+#include "catalog/pg_type.h"
 #include "executor/spi.h"
 #include "fmgr.h"
 #include "lib/stringinfo.h"
@@ -59,6 +60,7 @@
 #include "storage/latch.h" /* WaitEventSet, WaitEventSetWait … */
 #endif
 #include "tcop/utility.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
@@ -67,7 +69,7 @@
 
 PG_MODULE_MAGIC;
 
-#define PGDJ_VERSION   "2.0"
+#define PGDJ_VERSION   "2.2"
 #define PGDJ_APPNAME   "pg_dbms_job"
 
 /* * GUC variables  to be set in postgresql.conf */
@@ -141,7 +143,15 @@ static void notify_conn_close(void);
 static void notify_wait_set_build(void);
 static bool notify_drain(bool *got_async, bool *got_scheduled);
 
+static void begin_internal_xact(void);
+static bool run_as_job_user(long long jobid, const char *log_user,
+                            const char *schema_user, const char *query,
+                            const char *arg, TimestampTz *result,
+                            char *errtext, size_t errtext_len,
+                            char *sqlstate, size_t sqlstate_len);
 static void run_job(long long jobid, bool is_scheduled);
+static void update_next_date(long long jobid, TimestampTz next_date);
+static void mark_scheduled_broken(long long jobid);
 static void update_scheduled_success(long long jobid, double duration_secs);
 static void update_scheduled_failure(long long jobid);
 static void delete_job(long long jobid);
@@ -272,7 +282,9 @@ jobs_add(long long jobid, const char *what,
  * fetch_scheduled_jobs
  *
  * UPDATE ... RETURNING the rows that are due, mark them with this_date so
- * they won't be picked up again by concurrent calls.
+ * they won't be picked up again by concurrent calls.  The interval expression
+ * is user supplied code: it is not evaluated here but in the job worker, with
+ * the identity of the job owner.
  * Returns count of jobs added to pending_jobs.
  * =========================================================================
  */
@@ -286,7 +298,6 @@ fetch_scheduled_jobs(void)
     const char *sql =
         "UPDATE dbms_job.all_scheduled_jobs SET"
         "  this_date = current_timestamp,"
-        "  next_date = dbms_job.get_next_date(interval),"
         "  instance  = instance + 1"
         " WHERE interval IS NOT NULL"
         "   AND NOT broken"
@@ -294,10 +305,7 @@ fetch_scheduled_jobs(void)
         "   AND next_date <= current_timestamp"
         " RETURNING job, what, log_user, schema_user";
 
-    SetCurrentStatementStartTimestamp();
-    StartTransactionCommand();
-    SPI_connect();
-    PushActiveSnapshot(GetTransactionSnapshot());
+    begin_internal_xact();
 
     ret = SPI_execute(sql, false, 0);
     if (ret != SPI_OK_UPDATE_RETURNING)
@@ -369,10 +377,7 @@ fetch_async_jobs(void)
         "   AND interval IS NULL"
         "   AND next_date <= current_timestamp"
         " RETURNING job, what, log_user, schema_user";
-    SetCurrentStatementStartTimestamp();
-    StartTransactionCommand();
-    SPI_connect();
-    PushActiveSnapshot(GetTransactionSnapshot());
+    begin_internal_xact();
 
     /* -- all_async_jobs -- */
     ret = SPI_execute(sql1, false, 0);
@@ -927,11 +932,174 @@ shutdown:
 }
 
 /* =========================================================================
+ * begin_internal_xact
+ *
+ * Start a transaction used to read or update the job tables with the identity
+ * of the scheduler.  These statements must not depend on objects controlled by
+ * the users allowed to submit jobs:
+ *   - search_path is restricted to pg_catalog,
+ *   - ordinary triggers are not fired. A trigger function is executed with the
+ *     privileges of the user that modifies the table. Triggers that really
+ *     have to be fired by the scheduler must be declared ENABLE ALWAYS by the
+ *     owner of the table.  This can only be set by a superuser.
+ * Both settings are local to the transaction.
+ * =========================================================================
+ */
+static void
+begin_internal_xact(void)
+{
+    SetCurrentStatementStartTimestamp();
+    StartTransactionCommand();
+    SPI_connect();
+    PushActiveSnapshot(GetTransactionSnapshot());
+
+    (void) set_config_option("search_path", "pg_catalog, pg_temp",
+                             PGC_USERSET, PGC_S_SESSION,
+                             GUC_ACTION_LOCAL, true, 0, false);
+    if (superuser())
+        (void) set_config_option("session_replication_role", "replica",
+                                 PGC_SUSET, PGC_S_SESSION,
+                                 GUC_ACTION_LOCAL, true, 0, false);
+}
+
+/* =========================================================================
+ * run_as_job_user
+ *
+ * Execute user supplied code in its own transaction with the identity of the
+ * job owner.  SET ROLE is not enough for that, it can be reverted by the code
+ * itself.  Like for a SECURITY DEFINER function the user id is switched with
+ * SECURITY_LOCAL_USERID_CHANGE, which forbids any change of role or session
+ * authorization until the previous identity is restored.
+ *
+ * When arg is not NULL it is passed to the query as parameter $1 of type text.
+ * When result is not NULL the query must return a timestamp with time zone.
+ *
+ * Returns false on error, errtext and sqlstate are then filled.
+ * =========================================================================
+ */
+static bool
+run_as_job_user(long long jobid, const char *log_user,
+                const char *schema_user, const char *query,
+                const char *arg, TimestampTz *result,
+                char *errtext, size_t errtext_len,
+                char *sqlstate, size_t sqlstate_len)
+{
+    MemoryContext oldcontext = CurrentMemoryContext;
+    volatile bool success = true;
+
+    PG_TRY();
+    {
+        Oid  roleid;
+        Oid  save_userid;
+        int  save_sec_context;
+        int  save_nestlevel;
+        int  ret;
+
+        SetCurrentStatementStartTimestamp();
+        StartTransactionCommand();
+        SPI_connect();
+        PushActiveSnapshot(GetTransactionSnapshot());
+
+        /* The scheduler user must be allowed to become the job owner */
+        roleid = get_role_oid(log_user, false);
+        GetUserIdAndSecContext(&save_userid, &save_sec_context);
+#if PG_VERSION_NUM >= 160000
+        if (!member_can_set_role(save_userid, roleid))
+#else
+        if (!is_member_of_role(save_userid, roleid))
+#endif
+            ereport(ERROR,
+                    (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                     errmsg("permission denied to set role \"%s\"", log_user)));
+
+        SetUserIdAndSecContext(roleid,
+                               save_sec_context | SECURITY_LOCAL_USERID_CHANGE);
+        save_nestlevel = NewGUCNestLevel();
+
+        /* schema_user is a list of schemas, it must not be part of a query */
+        if (schema_user[0])
+            (void) set_config_option("search_path", schema_user,
+                                     PGC_USERSET, PGC_S_SESSION,
+                                     GUC_ACTION_SAVE, true, 0, false);
+
+        if (arg != NULL)
+        {
+            Oid   argtypes[1] = {TEXTOID};
+            Datum values[1];
+
+            values[0] = CStringGetTextDatum(arg);
+            ret = SPI_execute_with_args(query, 1, argtypes, values, NULL,
+                                        false, 0);
+        }
+        else
+            ret = SPI_execute(query, false, 0);
+
+        if (ret < 0)
+            elog(ERROR, "SPI error %d: %s", ret, SPI_result_code_string(ret));
+
+        if (result != NULL)
+        {
+            bool isnull = true;
+
+            if (ret == SPI_OK_SELECT && SPI_processed == 1)
+                *result = DatumGetTimestampTz(
+                    SPI_getbinval(SPI_tuptable->vals[0],
+                                  SPI_tuptable->tupdesc, 1, &isnull));
+            if (isnull)
+                ereport(ERROR,
+                        (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                         errmsg("interval of the job evaluates to NULL")));
+        }
+
+        /*
+         * Fire the deferred triggers while the settings of the job are still
+         * active, then forget all settings changed by the job.
+         */
+        ret = SPI_execute("SET CONSTRAINTS ALL IMMEDIATE", false, 0);
+        if (ret < 0)
+            elog(ERROR, "SPI error %d: %s", ret, SPI_result_code_string(ret));
+        AtEOXact_GUC(false, save_nestlevel);
+
+        SPI_finish();
+        PopActiveSnapshot();
+
+        /*
+         * User code can still be executed at commit, restore the identity of
+         * the scheduler only once the transaction is terminated.
+         */
+        CommitTransactionCommand();
+        SetUserIdAndSecContext(save_userid, save_sec_context);
+    }
+    PG_CATCH();
+    {
+        ErrorData *edata;
+
+        success = false;
+        MemoryContextSwitchTo(oldcontext);
+        edata = CopyErrorData();
+        FlushErrorState();
+
+        /* This also restores the user id and the settings */
+        AbortCurrentTransaction();
+        MemoryContextSwitchTo(oldcontext);
+
+        strlcpy(errtext, edata->message ? edata->message : "", errtext_len);
+        strlcpy(sqlstate, unpack_sql_state(edata->sqlerrcode), sqlstate_len);
+        FreeErrorData(edata);
+        elog(WARNING, "%s: job %lld failed: %s", PGDJ_APPNAME, jobid, errtext);
+    }
+    PG_END_TRY();
+
+    return success;
+}
+
+/* =========================================================================
  * run_job  –  execute one job inside the per-job worker process
  *
  * Steps:
- *   1. Read what / log_user / schema_user from the DB.
- *   2. Execute the PL/pgSQL DO block.
+ *   1. Read what / log_user / schema_user / interval from the DB.
+ *   2. Compute next_date then execute the PL/pgSQL DO block, both with the
+ *      identity of the job owner, see run_as_job_user().
  *   3. Update job metadata (success/failure counters).
  *   4. Store run history in all_scheduler_job_run_details.
  * =========================================================================
@@ -940,8 +1108,10 @@ static void
 run_job(long long jobid, bool is_scheduled)
 {
     StringInfoData  sql;
+    StringInfoData  body;
     int             ret;
     char           *what        = NULL;
+    char           *interval    = NULL;
     char           *log_user    = NULL;
     char           *schema_user = NULL;
     const char     *src_table   = is_scheduled
@@ -949,6 +1119,7 @@ run_job(long long jobid, bool is_scheduled)
                                   : "dbms_job.all_async_jobs";
     struct timeval tv0, tv1;
     bool  success  = true;
+    bool  interval_failed = false;
     char  errtext[2048] = "";
     char  sqlstate[16]  = "";
     char  pqstatus[64]  = "Query returning no data success";
@@ -964,13 +1135,10 @@ run_job(long long jobid, bool is_scheduled)
      */
     initStringInfo(&sql);
     appendStringInfo(&sql,
-        "SELECT what, log_user, schema_user FROM %s WHERE job = %lld",
-        src_table, jobid);
+        "SELECT what, log_user, schema_user, %s FROM %s WHERE job = %lld",
+        is_scheduled ? "interval" : "NULL::text", src_table, jobid);
 
-    SetCurrentStatementStartTimestamp();
-    StartTransactionCommand();
-    SPI_connect();
-    PushActiveSnapshot(GetTransactionSnapshot());
+    begin_internal_xact();
 
     ret = SPI_execute(sql.data, true /* read-only */, 0);
     if (ret != SPI_OK_SELECT || SPI_processed == 0)
@@ -990,10 +1158,18 @@ run_job(long long jobid, bool is_scheduled)
     schema_user = SPI_getvalue(SPI_tuptable->vals[0],
                                SPI_tuptable->tupdesc, 3);
 
-    /* Copy strings before SPI_finish invalidates them */
-    what        = what        ? pstrdup(what)        : pstrdup("");
-    log_user    = log_user    ? pstrdup(log_user)    : pstrdup("");
-    schema_user = schema_user ? pstrdup(schema_user) : pstrdup("");
+    interval    = SPI_getvalue(SPI_tuptable->vals[0],
+                               SPI_tuptable->tupdesc, 4);
+
+    /*
+     * Copy the strings out of the SPI memory context, which is released by
+     * SPI_finish().
+     */
+    what        = MemoryContextStrdup(TopMemoryContext, what ? what : "");
+    log_user    = MemoryContextStrdup(TopMemoryContext, log_user ? log_user : "");
+    schema_user = MemoryContextStrdup(TopMemoryContext, schema_user ? schema_user : "");
+    if (interval != NULL)
+        interval = MemoryContextStrdup(TopMemoryContext, interval);
 
     SPI_finish();
     PopActiveSnapshot();
@@ -1009,7 +1185,6 @@ run_job(long long jobid, bool is_scheduled)
     t   = (time_t) tv0.tv_sec;
     tms = localtime(&t);
     strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", tms);
-    what = pstrdup(what);           /* already done above; harmless */
     /* store start_ts separately */
     (void) buf;  /* used below via local var */
 
@@ -1017,92 +1192,54 @@ run_job(long long jobid, bool is_scheduled)
     strftime(start_ts, sizeof(start_ts),
                  "%Y-%m-%d %H:%M:%S", localtime(&t));
 
-    SetCurrentStatementStartTimestamp();
-    StartTransactionCommand();
-    SPI_connect();
-    PushActiveSnapshot(GetTransactionSnapshot());
-
-    /* SET ROLE */
-    if (log_user[0])
+    /*
+     * Evaluate the interval first, the new next_date is computed at start of
+     * execution.  When it can not be evaluated the job is not executed and is
+     * marked as broken, otherwise it would be retried at each poll.
+     */
+    if (interval != NULL)
     {
+        TimestampTz next_date = 0;
+
+        success = run_as_job_user(jobid, log_user, schema_user,
+                                  "SELECT dbms_job.get_next_date($1)",
+                                  interval, &next_date,
+                                  errtext, sizeof(errtext),
+                                  sqlstate, sizeof(sqlstate));
+        if (success)
+            update_next_date(jobid, next_date);
+        else
+            interval_failed = true;
+    }
+
+    if (success)
+    {
+        /* Build the DO block, the body is passed as a quoted literal */
+        initStringInfo(&body);
+        appendStringInfo(&body,
+            "\nDECLARE\n"
+            "  job bigint := %lld;\n"
+            "  next_date timestamp with time zone := current_timestamp;\n"
+            "  broken boolean := false;\n"
+            "BEGIN\n"
+            "  %s\n"
+            "END;\n",
+            jobid, what);
         resetStringInfo(&sql);
-        appendStringInfo(&sql, "SET ROLE %s", quote_identifier(log_user));
-        ret = SPI_execute(sql.data, false, 0);
-        if (ret < 0)
-        {
-            elog(WARNING, "%s: job %lld: SET ROLE %s failed (SPI %d)",
-                 PGDJ_APPNAME, jobid, log_user, ret);
-            SPI_finish();
-            PopActiveSnapshot();
-            AbortCurrentTransaction();
-            return;
-        }
+        appendStringInfo(&sql, "DO %s", quote_literal_cstr(body.data));
+
+        if (pgdj_debug)
+            elog(LOG, "%s: job %lld executing: %s", PGDJ_APPNAME, jobid, what);
+
+        success = run_as_job_user(jobid, log_user, schema_user,
+                                  sql.data, NULL, NULL,
+                                  errtext, sizeof(errtext),
+                                  sqlstate, sizeof(sqlstate));
     }
 
-    /* SET LOCAL search_path */
-    if (schema_user[0])
-    {
-        resetStringInfo(&sql);
-        appendStringInfo(&sql, "SET LOCAL search_path TO %s", schema_user);
-        ret = SPI_execute(sql.data, false, 0);
-        if (ret < 0)
-            elog(WARNING, "%s: job %lld: SET search_path failed",
-                 PGDJ_APPNAME, jobid);
-    }
-
-    /* Build the DO block */
-    resetStringInfo(&sql);
-    appendStringInfo(&sql,
-        "DO $pg_dbms_job$\n"
-        "DECLARE\n"
-        "  job bigint := %lld;\n"
-        "  next_date timestamp with time zone := current_timestamp;\n"
-        "  broken boolean := false;\n"
-        "BEGIN\n"
-        "  %s\n"
-        "END;\n"
-        "$pg_dbms_job$",
-        jobid, what);
-
-    if (pgdj_debug)
-        elog(LOG, "%s: job %lld executing: %s", PGDJ_APPNAME, jobid, what);
-
-    PG_TRY();
-    {
-        ret = SPI_execute(sql.data, false, 0);
-        if (ret < 0)
-        {
-            success = false;
-            snprintf(pqstatus, sizeof(pqstatus), "The query failed");
-            snprintf(errtext,  sizeof(errtext),
-                     "SPI error %d: %s", ret, SPI_result_code_string(ret));
-        }
-    }
-    PG_CATCH();
-    {
-        ErrorData *edata;
-        success = false;
+    if (!success)
         snprintf(pqstatus, sizeof(pqstatus), "The query failed");
-        edata = CopyErrorData();
-        FlushErrorState();
-        snprintf(errtext,  sizeof(errtext),
-                 "%s", edata->message ? edata->message : "");
-        snprintf(sqlstate, sizeof(sqlstate),
-                 "%s", unpack_sql_state(edata->sqlerrcode));
-        FreeErrorData(edata);
-        elog(WARNING, "%s: job %lld failed: %s", PGDJ_APPNAME, jobid, errtext);
-        SPI_finish();
-        PopActiveSnapshot();
-        AbortCurrentTransaction();
-        goto post_exec;
-    }
-    PG_END_TRY();
 
-    SPI_finish();
-    PopActiveSnapshot();
-    CommitTransactionCommand();
-
-post_exec:
     gettimeofday(&tv1, NULL);
     duration = (double)(tv1.tv_sec  - tv0.tv_sec) +
                       (double)(tv1.tv_usec - tv0.tv_usec) / 1e6;
@@ -1113,7 +1250,9 @@ post_exec:
      */
     if (is_scheduled)
     {
-        if (success)
+        if (interval_failed)
+            mark_scheduled_broken(jobid);
+        else if (success)
             update_scheduled_success(jobid, duration);
         else
             update_scheduled_failure(jobid);
@@ -1136,6 +1275,51 @@ post_exec:
  * =========================================================================
  */
 
+/* Store the date of the next execution */
+static void
+update_next_date(long long jobid, TimestampTz next_date)
+{
+    Oid   argtypes[2] = {TIMESTAMPTZOID, INT8OID};
+    Datum values[2];
+
+    values[0] = TimestampTzGetDatum(next_date);
+    values[1] = Int64GetDatum((int64) jobid);
+
+    begin_internal_xact();
+    if (SPI_execute_with_args(
+            "UPDATE dbms_job.all_scheduled_jobs SET next_date = $1"
+            " WHERE job = $2",
+            2, argtypes, values, NULL, false, 0) != SPI_OK_UPDATE)
+        elog(WARNING, "%s: could not update next_date for job %lld",
+             PGDJ_APPNAME, jobid);
+    SPI_finish();
+    PopActiveSnapshot();
+    CommitTransactionCommand();
+}
+
+/* The interval of the job can not be evaluated, do not try to run it again */
+static void
+mark_scheduled_broken(long long jobid)
+{
+    StringInfoData sql;
+
+    begin_internal_xact();
+    initStringInfo(&sql);
+    appendStringInfo(&sql,
+        "UPDATE dbms_job.all_scheduled_jobs SET"
+        "  this_date = NULL,"
+        "  broken    = true,"
+        "  failures  = coalesce(failures, 0) + 1"
+        " WHERE job = %lld",
+        jobid);
+    if (SPI_execute(sql.data, false, 0) != SPI_OK_UPDATE)
+        elog(WARNING, "%s: could not mark job %lld as broken",
+             PGDJ_APPNAME, jobid);
+    SPI_finish();
+    PopActiveSnapshot();
+    CommitTransactionCommand();
+}
+
 /* Oracle 12c behaviour: on success reset failures, record last_date */
 static void
 update_scheduled_success(long long jobid, double duration_secs)
@@ -1152,10 +1336,7 @@ update_scheduled_success(long long jobid, double duration_secs)
         " WHERE job = %lld",
         duration_secs, jobid);
 
-    SetCurrentStatementStartTimestamp();
-    StartTransactionCommand();
-    SPI_connect();
-    PushActiveSnapshot(GetTransactionSnapshot());
+    begin_internal_xact();
     if (SPI_execute(sql.data, false, 0) != SPI_OK_UPDATE)
         elog(WARNING, "%s: could not update metadata for job %lld after success",
              PGDJ_APPNAME, jobid);
@@ -1177,10 +1358,7 @@ update_scheduled_failure(long long jobid)
         " WHERE job = %lld",
         jobid);
 
-    SetCurrentStatementStartTimestamp();
-    StartTransactionCommand();
-    SPI_connect();
-    PushActiveSnapshot(GetTransactionSnapshot());
+    begin_internal_xact();
     if (SPI_execute(sql.data, false, 0) != SPI_OK_UPDATE)
         elog(WARNING, "%s: could not update metadata for job %lld after failure",
              PGDJ_APPNAME, jobid);
@@ -1201,10 +1379,7 @@ delete_job(long long jobid)
         "DELETE FROM dbms_job.all_async_jobs WHERE job = %lld RETURNING job",
         jobid);
 
-    SetCurrentStatementStartTimestamp();
-    StartTransactionCommand();
-    SPI_connect();
-    PushActiveSnapshot(GetTransactionSnapshot());
+    begin_internal_xact();
 
     ret = SPI_execute(sql.data, false, 0);
     if (ret == SPI_OK_DELETE_RETURNING && SPI_processed == 0)
@@ -1258,10 +1433,7 @@ store_run_details(const char *owner, long long jobid,
     if (pgdj_debug)
         elog(LOG, "%s: store run details for job %lld: %s", PGDJ_APPNAME, jobid, sql.data);
 
-    SetCurrentStatementStartTimestamp();
-    StartTransactionCommand();
-    SPI_connect();
-    PushActiveSnapshot(GetTransactionSnapshot());
+    begin_internal_xact();
     if (SPI_execute(sql.data, false, 0) != SPI_OK_INSERT)
         elog(WARNING, "%s: could not store run details for job %lld",
              PGDJ_APPNAME, jobid);

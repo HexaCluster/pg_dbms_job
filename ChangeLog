@@ -1,3 +1,28 @@
+Wed Dec 23 2026 - Version 2.2.0
+
+This is a security release, all users of version 2.x must upgrade. The library
+must be updated and PostgreSQL restarted.
+
+  - Execute the jobs with the identity of their owner in a way that can not be
+    reverted by the code of the job. SET ROLE, RESET ROLE and SET SESSION
+    AUTHORIZATION are no more allowed in a job. Thanks to Eren Cakar fo the
+    report.
+  - Evaluate the interval of a job in its worker with the identity of the job
+    owner instead of the scheduler user. A job with an interval that can not be
+    evaluated is marked as broken and no more stops the scheduler.
+  - Do not build a query with the content of column schema_user.
+  - Protect the internal queries of the scheduler from the settings left by a
+    job and from triggers created on the pg_dbms_job tables. Triggers that must
+    be fired by the scheduler have to be set to ENABLE ALWAYS.
+  - Do not recommend GRANT ALL on the pg_dbms_job tables anymore. The extension
+    update reports the roles that have unnecessary privileges, they must be
+    revoked manually. See chapter Security of the documentation.
+  - View dbms_job.all_jobs only shows the jobs of the current user, like the
+    tables. Superusers and the owner of the tables still see all jobs.
+  - Fix use of memory already released when reading the job definition.
+  - Report in the history errors raised at commit time of a job.
+
+
 Fri Dec 4 2026 - Version 2.1.0
 
 This is a maintenance release to fix issues since last release.

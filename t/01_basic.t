@@ -33,7 +33,7 @@ ok( $? == 0, "Import manually pg_dbms_job extension file");
 # Set privilege to allow user regress_dbms_job_user to work with the extension
 $ret = `psql -d regress_dbms_job -c "GRANT USAGE ON SCHEMA dbms_job TO regress_dbms_job_user"`;
 ok( $? == 0, "Add privileges to test user on pg_dbms_job schema");
-$ret = `psql -d regress_dbms_job -c "GRANT ALL ON ALL TABLES IN SCHEMA dbms_job TO regress_dbms_job_user"`;
+$ret = `psql -d regress_dbms_job -c "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA dbms_job TO regress_dbms_job_user"`;
 ok( $? == 0, "Add privileges to test user on pg_dbms_job tables");
 $ret = `psql -d regress_dbms_job -c "GRANT ALL ON ALL SEQUENCES IN SCHEMA dbms_job TO regress_dbms_job_user"`;
 ok( $? == 0, "Add privileges to test user on pg_dbms_job sequences");
